@@ -1,1 +1,126 @@
+"""Core MBFN PyTorch architecture.
 
+Inputs are a preprocessed motion sequence [batch, length, seq_dim], a
+mask [batch, length] with 1 for valid timesteps and 0 for padding, and
+preprocessed trajectory- and segment-level features [batch, tabular_dim].
+Every input trajectory needs at least one valid timestep.
+"""
+
+import torch
+import torch.nn as nn
+
+
+NUM_CLASSES = 4
+
+
+class MultiScaleConvBlock(nn.Module):
+    def __init__(self, input_dim, hidden_dim=96):
+        super().__init__()
+        self.branches = nn.ModuleList([
+            nn.Sequential(nn.Conv1d(input_dim, hidden_dim, k, padding=k // 2), nn.BatchNorm1d(hidden_dim), nn.GELU(), nn.Dropout(0.12))
+            for k in [3, 7, 15]
+        ])
+        self.proj = nn.Sequential(nn.Conv1d(hidden_dim * 3, hidden_dim * 2, 1), nn.BatchNorm1d(hidden_dim * 2), nn.GELU(), nn.Dropout(0.12))
+        self.shortcut = nn.Conv1d(input_dim, hidden_dim * 2, 1)
+        self.channel_gate = nn.Sequential(nn.AdaptiveAvgPool1d(1), nn.Conv1d(hidden_dim * 2, hidden_dim // 2, 1), nn.GELU(), nn.Conv1d(hidden_dim // 2, hidden_dim * 2, 1), nn.Sigmoid())
+
+    def forward(self, x):
+        x_t = x.transpose(1, 2)
+        h = self.proj(torch.cat([b(x_t) for b in self.branches], dim=1))
+        h = h + self.shortcut(x_t)
+        h = h * self.channel_gate(h)
+        return h.transpose(1, 2)
+
+
+class BehaviorAwareAttention(nn.Module):
+    def __init__(self, feature_dim, seq_input_dim):
+        super().__init__()
+        self.temporal_score = nn.Sequential(
+            nn.Linear(feature_dim, feature_dim // 2),
+            nn.Tanh(),
+            nn.Linear(feature_dim // 2, 1),
+        )
+        self.behavior_score = nn.Sequential(
+            nn.Linear(seq_input_dim, 32),
+            nn.GELU(),
+            nn.Linear(32, 1),
+        )
+
+    def forward(self, h, raw_seq, mask):
+        temporal = self.temporal_score(h).squeeze(-1)
+        behavior = self.behavior_score(raw_seq).squeeze(-1)
+        score = temporal + behavior
+        score = score.masked_fill(mask == 0, -1e9)
+        attn = torch.softmax(score, dim=1)
+        pooled = torch.sum(h * attn.unsqueeze(-1), dim=1)
+        return pooled, attn
+
+
+class MultiScaleBehaviorAwareModel(nn.Module):
+    def __init__(self, seq_dim, tabular_dim, num_classes=NUM_CLASSES):
+        super().__init__()
+        self.seq_input_proj = nn.Sequential(nn.LayerNorm(seq_dim), nn.Linear(seq_dim, 64), nn.GELU(), nn.Dropout(0.08))
+        self.seq_encoder = MultiScaleConvBlock(64, hidden_dim=96)
+        encoded_dim = 192
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=encoded_dim,
+            nhead=4,
+            dim_feedforward=384,
+            dropout=0.12,
+            batch_first=True,
+            activation="gelu",
+            norm_first=True,
+        )
+        self.context_encoder = nn.TransformerEncoder(encoder_layer, num_layers=3)
+        self.attention = BehaviorAwareAttention(encoded_dim, seq_dim)
+        self.seq_projector = nn.Sequential(
+            nn.Linear(encoded_dim * 3, 160),
+            nn.LayerNorm(160),
+            nn.GELU(),
+            nn.Dropout(0.2),
+            nn.Linear(160, 128),
+            nn.LayerNorm(128),
+            nn.GELU(),
+        )
+        self.tabular_encoder = nn.Sequential(
+            nn.Linear(tabular_dim, 128),
+            nn.BatchNorm1d(128),
+            nn.GELU(),
+            nn.Dropout(0.12),
+            nn.Linear(128, 160),
+            nn.BatchNorm1d(160),
+            nn.GELU(),
+            nn.Dropout(0.12),
+            nn.Linear(160, 128),
+            nn.BatchNorm1d(128),
+            nn.GELU(),
+        )
+        self.fusion_gate = nn.Sequential(
+            nn.Linear(256, 128),
+            nn.GELU(),
+            nn.Linear(128, 128),
+            nn.Sigmoid(),
+        )
+        self.fusion_classifier = nn.Sequential(
+            nn.Linear(128, 96),
+            nn.BatchNorm1d(96),
+            nn.GELU(),
+            nn.Dropout(0.25),
+            nn.Linear(96, num_classes),
+        )
+
+    def forward(self, seq, mask, tabular, return_attention=False):
+        h = self.seq_encoder(self.seq_input_proj(seq))
+        h = self.context_encoder(h, src_key_padding_mask=(mask == 0))
+        attn_pool, attn = self.attention(h, seq, mask)
+        valid_mask = mask.unsqueeze(-1)
+        mean_pool = (h * valid_mask).sum(dim=1) / valid_mask.sum(dim=1).clamp(min=1.0)
+        max_pool = h.masked_fill(valid_mask == 0, -1e4).max(dim=1).values
+        seq_repr = self.seq_projector(torch.cat([attn_pool, mean_pool, max_pool], dim=1))
+        tab_repr = self.tabular_encoder(tabular)
+        gate = self.fusion_gate(torch.cat([seq_repr, tab_repr], dim=1))
+        fused = gate * seq_repr + (1.0 - gate) * tab_repr
+        logits = self.fusion_classifier(fused)
+        if return_attention:
+            return logits, attn
+        return logits

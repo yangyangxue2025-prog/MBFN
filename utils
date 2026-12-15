@@ -1,1 +1,38 @@
+"""Selected sequence and segment utilities from the MBFN experiments."""
 
+import numpy as np
+
+
+def resample_or_pad_sequence(values: np.ndarray, length: int) -> tuple[np.ndarray, np.ndarray]:
+    if len(values) == 0:
+        return np.zeros((length, values.shape[1]), dtype=np.float32), np.zeros(length, dtype=np.float32)
+    if len(values) == length:
+        return values.astype(np.float32), np.ones(length, dtype=np.float32)
+    if len(values) > length:
+        idx = np.linspace(0, len(values) - 1, length).round().astype(int)
+        return values[idx].astype(np.float32), np.ones(length, dtype=np.float32)
+    padded = np.zeros((length, values.shape[1]), dtype=np.float32)
+    mask = np.zeros(length, dtype=np.float32)
+    padded[:len(values)] = values.astype(np.float32)
+    mask[:len(values)] = 1.0
+    return padded, mask
+
+
+def summarize_segments(state_mask, durations, distances=None, speeds=None):
+    state_mask = np.asarray(state_mask, dtype=bool)
+    durations = np.asarray(durations, dtype=float)
+    distances = np.zeros_like(durations) if distances is None else np.asarray(distances, dtype=float)
+    speeds = np.zeros_like(durations) if speeds is None else np.asarray(speeds, dtype=float)
+    segment_durations, segment_distances, segment_speeds = [], [], []
+    start = None
+    for i, active in enumerate(state_mask):
+        if active and start is None:
+            start = i
+        if start is not None and ((not active) or i == len(state_mask) - 1):
+            end = i if not active else i + 1
+            segment_durations.append(float(np.nansum(durations[start:end])))
+            segment_distances.append(float(np.nansum(distances[start:end])))
+            valid_speeds = speeds[start:end][np.isfinite(speeds[start:end])]
+            segment_speeds.append(float(valid_speeds.mean()) if valid_speeds.size else 0.0)
+            start = None
+    return segment_durations, segment_distances, segment_speeds

@@ -1,1 +1,39 @@
+"""Synthetic tensors illustrating the MBFN input interface.
 
+These values are generated for a forward-pass example. They are not actual
+AIS observations or inputs for reproducing the reported results.
+"""
+
+import torch
+
+
+SHIP_TYPES = ("Dry bulk carrier", "Oil tanker", "Fishing vessel", "Container ship")
+SEQUENCE_FEATURES = (
+    'lat_rel',
+    'lon_rel',
+    'sog_norm',
+    'cog_sin',
+    'cog_cos',
+    'delta_t_norm',
+    'delta_distance_norm',
+    'delta_sog_norm',
+    'turn_rate_norm',
+    'acceleration_norm',
+    'is_stop',
+    'is_high_speed',
+)
+MAX_SEQUENCE_LENGTH = 256
+TABULAR_FEATURE_COUNT = 25 + 43
+
+
+def example_batch():
+    generator = torch.Generator().manual_seed(7)
+    valid_lengths = torch.tensor([24, 32, 48, 64])
+    mask = torch.arange(MAX_SEQUENCE_LENGTH)[None, :] < valid_lengths[:, None]
+    seq = torch.randn(len(SHIP_TYPES), MAX_SEQUENCE_LENGTH, len(SEQUENCE_FEATURES),
+                      generator=generator)
+    seq[..., -2:] = torch.randint(0, 2, seq[..., -2:].shape, generator=generator)
+    seq = seq.masked_fill(~mask.unsqueeze(-1), 0.0)
+    tabular = torch.randn(len(SHIP_TYPES), TABULAR_FEATURE_COUNT, generator=generator)
+    labels = torch.arange(len(SHIP_TYPES))
+    return seq, mask, tabular, labels
