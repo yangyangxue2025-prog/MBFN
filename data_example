@@ -1,39 +1,31 @@
-"""Synthetic tensors illustrating the MBFN input interface.
+"""Synthetic AIS tracks for checking the interface only."""
+from pathlib import Path
+from runpy import run_path
 
-These values are generated for a forward-pass example. They are not actual
-AIS observations or inputs for reproducing the reported results.
-"""
-
+import numpy as np
 import torch
-
 
 SHIP_TYPES = ("Dry bulk carrier", "Oil tanker", "Fishing vessel", "Container ship")
 SEQUENCE_FEATURES = (
-    'lat_rel',
-    'lon_rel',
-    'sog_norm',
-    'cog_sin',
-    'cog_cos',
-    'delta_t_norm',
-    'delta_distance_norm',
-    'delta_sog_norm',
-    'turn_rate_norm',
-    'acceleration_norm',
-    'is_stop',
-    'is_high_speed',
+    "lat_rel", "lon_rel", "sog_norm", "cog_sin", "cog_cos",
+    "delta_t_norm", "delta_distance_norm", "delta_sog_norm",
+    "absolute_cog_change_norm", "acceleration_norm", "is_stop", "is_high_speed",
 )
 MAX_SEQUENCE_LENGTH = 256
 TABULAR_FEATURE_COUNT = 25 + 43
 
 
 def example_batch():
-    generator = torch.Generator().manual_seed(7)
-    valid_lengths = torch.tensor([24, 32, 48, 64])
-    mask = torch.arange(MAX_SEQUENCE_LENGTH)[None, :] < valid_lengths[:, None]
-    seq = torch.randn(len(SHIP_TYPES), MAX_SEQUENCE_LENGTH, len(SEQUENCE_FEATURES),
-                      generator=generator)
-    seq[..., -2:] = torch.randint(0, 2, seq[..., -2:].shape, generator=generator)
-    seq = seq.masked_fill(~mask.unsqueeze(-1), 0.0)
-    tabular = torch.randn(len(SHIP_TYPES), TABULAR_FEATURE_COUNT, generator=generator)
-    labels = torch.arange(len(SHIP_TYPES))
-    return seq, mask, tabular, labels
+    features = run_path(str(Path(__file__).with_name("utils")))["features"]
+    rows = []
+    for i, length in enumerate([24, 32, 48, 64]):
+        t = np.arange(length)
+        speed = (2 + 4*i) + 2*np.sin(t/3)
+        rows.append(features(np.column_stack([
+            t*600, 30 + .01*t, 120 + .01*t, speed, (359 + 3*t) % 360,
+        ])))
+    seq, mask, stats = map(np.stack, zip(*rows))
+    # Only for this self-contained example. Real data uses training-only statistics.
+    stats = (stats - stats.mean(0)) / np.maximum(stats.std(0), 1e-8)
+    return (torch.from_numpy(seq), torch.from_numpy(mask),
+            torch.tensor(stats, dtype=torch.float32), torch.arange(len(SHIP_TYPES)))

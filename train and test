@@ -1,13 +1,15 @@
-"""Core MBFN training and evaluation steps for preprocessed batches.
-
-The caller supplies the model, criterion, optimiser and data loader.
-Use python "train and test" to run a forward-pass check on synthetic tensors.
-"""
+"""MBFN training and held-out evaluation (Algorithm 1)."""
 
 from pathlib import Path
 from runpy import run_path
 
+import argparse
+import copy
+
+import numpy as np
+import pandas as pd
 import torch
+from torch.utils.data import DataLoader, TensorDataset
 
 
 def train_epoch(model, loader, criterion, optimiser, device):
@@ -40,16 +42,189 @@ def predict(model, loader, device):
     return torch.cat(targets), torch.cat(predictions)
 
 
-def main():
-    directory = Path(__file__).resolve().parent
-    example = run_path(str(directory / "data_example"))
-    architecture = run_path(str(directory / "model"))
-    seq, mask, tabular, labels = example["example_batch"]()
-    model = architecture["MultiScaleBehaviorAwareModel"](seq.shape[-1], tabular.shape[-1])
-    targets, predictions = predict(model, [(seq, mask, tabular, labels)], "cpu")
-    print(f"Synthetic forward pass completed for {targets.numel()} samples.")
-    print("Predicted class indices:", predictions.tolist())
+
+ROOT = Path(__file__).resolve().parent
+features = run_path(str(ROOT / "utils"))["features"]
+MBFN = run_path(str(ROOT / "model"))["MultiScaleBehaviorAwareModel"]
+
+
+def split(labels, independent=False):
+    sets = [[], [], []]
+    for c in range(4):
+        ids = np.flatnonzero(labels == c)
+        n = len(ids)
+        if independent and n != 600:
+            raise ValueError("Independent study requires 600 vessels per class")
+        if n < 7:
+            raise ValueError("Need at least seven vessels per class")
+        a, b = (491, 54) if independent else (7*n//10, 15*n//100)
+        ids = np.random.RandomState(42).permutation(ids)
+        for group, part in zip(sets, np.split(ids, [a, a+b])):
+            group.extend(part)
+    return tuple(np.asarray(group) for group in sets)
+
+
+def read_tracks(path, labeled=True):
+    cols = ["timestamp", "lat", "lon", "sog", "cog"]
+    required = ["vessel_id", *cols] + (["label"] if labeled else [])
+    df = pd.read_csv(path, usecols=required,
+                     dtype={"vessel_id": str}).dropna().drop_duplicates()
+    if not labeled:
+        df["label"] = -1
+    if labeled and not df.label.isin(range(4)).all():
+        raise ValueError("Labels must be 0, 1, 2 or 3")
+    df[cols] = df[cols].astype(float)
+    tracks, labels = [], []
+    for key, group in df.groupby("vessel_id"):
+        if group.label.nunique() != 1:
+            raise ValueError(f"Inconsistent labels for {key}")
+        labels.append(int(group.label.iloc[0]))
+        tracks.append(group.sort_values("timestamp")[cols].to_numpy())
+    return tracks, np.array(labels)
+
+
+def preprocess(stats, train):
+    stats = np.where(np.isfinite(stats), stats, np.nan)
+    median = np.nanmedian(stats[train], axis=0)
+    if not np.isfinite(median).all():
+        raise ValueError("Entire feature missing in training data")
+    filled = np.where(np.isnan(stats), median, stats)
+    mean, std = filled[train].mean(0), filled[train].std(0)
+    scale = np.where(std > 0, std, 1.)
+    return (filled - mean) / scale, dict(median=median, mean=mean, scale=scale)
+
+
+def metrics(y, pred):
+    cm = torch.bincount(4*y + pred, minlength=16).reshape(4, 4)
+    f1 = 2. * cm.diag().double() / (cm.sum(0) + cm.sum(1)).clamp_min(1)
+    return dict(accuracy=(y == pred).double().mean().item(),
+                macro_f1=f1.mean().item(), class_f1=f1.tolist())
+
+
+def fit(tracks, labels, *, epochs=45, seed=1234, independent=False,
+        prefix=1., test_prefix=1., missing=0., save=None, review=False, unknown=None):
+    if not (1 <= epochs <= 45 and 0 < prefix <= 1 and 0 < test_prefix <= 1
+            and 0 <= missing < 1):
+        raise ValueError("Invalid training length or observation fraction")
+    if sum([prefix < 1, test_prefix < 1, missing > 0]) > 1:
+        raise ValueError("Choose one observation experiment at a time")
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    train, val, test = split(labels, independent)
+    held_out = set(test)
+    rows = []
+    for i, track in enumerate(tracks):
+        ratio = test_prefix if i in held_out and test_prefix < 1 else prefix
+        if i in held_out and missing:
+            keep = max(1, round(len(track)*(1-missing)))
+            track = track[np.sort(rng.choice(len(track), keep, replace=False))]
+        rows.append(features(track[:max(1, round(len(track)*ratio))]))
+    seq, mask, stats = map(np.stack, zip(*rows))
+    stats, params = preprocess(stats, train)
+    data = TensorDataset(torch.from_numpy(seq), torch.from_numpy(mask),
+                         torch.tensor(stats, dtype=torch.float32), torch.LongTensor(labels))
+
+    def loader(ids, shuffle=False):
+        subset = torch.utils.data.Subset(data, ids)
+        # Keep singleton tails with their preceding batch for BatchNorm.
+        if shuffle and len(ids) % 64 == 1:
+            order = torch.randperm(len(ids)).tolist()
+            batches = [order[i:i+64] for i in range(0, len(order), 64)]
+            batches[-1].append(batches[-2].pop())
+            return DataLoader(subset, batch_sampler=batches)
+        return DataLoader(subset, batch_size=64, shuffle=shuffle)
+
+    model = MBFN(12, 68).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=6e-4, weight_decay=1e-4)
+    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, epochs, eta_min=1e-5)
+    loss = torch.nn.CrossEntropyLoss(weight=torch.tensor([1., 1.1, 1., 1.], device=device),
+                                     label_smoothing=.03)
+    best, wait = -1., 0
+    for epoch in range(1, epochs+1):
+        training_loss = train_epoch(model, loader(train, True), loss, optimizer, device)
+        if not np.isfinite(training_loss):
+            raise FloatingPointError("Non-finite training loss")
+        result = metrics(*predict(model, loader(val), device))
+        score = .8 * result["macro_f1"] + .2 * result["class_f1"][1]
+        print(f"epoch={epoch} loss={training_loss:.5f} validation={score:.5f}")
+        if score > best:
+            best, wait, best_epoch = score, 0, epoch
+            weights = copy.deepcopy(model.state_dict())
+        else:
+            wait += 1
+            if wait >= 10:
+                break
+        schedule.step()
+    model.load_state_dict(weights)
+    if save:
+        torch.save(dict(model=weights, epoch=best_epoch, seed=seed,
+                        **{k: torch.tensor(v) for k, v in params.items()}), save)
+    report = metrics(*predict(model, loader(test), device))
+    if review or unknown:
+        ref, _ = representations(model, loader(train), device)
+        v, vp = representations(model, loader(val), device)
+        z, zp = representations(model, loader(test), device)
+        limits = calibrate(ref, v, vp)
+        report["thresholds"] = limits.tolist()
+        report["flagged"] = int((distances(ref, z) > limits[zp]).sum())
+        if unknown:
+            tracks_new, _ = read_tracks(unknown, labeled=False)
+            seq_new, mask_new, tab = map(np.stack, zip(*(features(x) for x in tracks_new)))
+            tab = np.where(np.isfinite(tab), tab, params["median"])
+            tab = (tab - params["mean"]) / params["scale"]
+            extra = TensorDataset(torch.from_numpy(seq_new), torch.from_numpy(mask_new),
+                                  torch.tensor(tab, dtype=torch.float32),
+                                  torch.full((len(tab),), -1))
+            u, up = representations(model, DataLoader(extra, batch_size=64), device)
+            report["unknown_count"] = len(u)
+            report["unknown_flagged"] = int((distances(ref, u) > limits[up]).sum())
+    return report
+
+
+@torch.no_grad()
+def representations(model, loader, device):
+    model.eval()
+    vectors, predictions = [], []
+    for seq, mask, stats, _ in loader:
+        logits, detail = model(seq.to(device), mask.to(device), stats.to(device),
+                               return_details=True)
+        vectors.append(detail["fused"].cpu())
+        predictions.append(logits.argmax(1).cpu())
+    return torch.cat(vectors), torch.cat(predictions)
+
+
+def distances(ref, z):
+    return torch.cdist(z.double(), ref.double()).topk(7, largest=False).values.mean(1)
+
+
+def calibrate(ref, v, vp):
+    scores = distances(ref, v)
+    limits = []
+    for c in range(4):
+        subset = scores[vp == c].sort().values
+        if not len(subset):
+            raise ValueError(f"No validation predictions for class {c} to calibrate")
+        limits.append(subset[int(np.ceil(.98 * len(subset))) - 1])
+    return torch.stack(limits)
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("csv", nargs="?")
+    parser.add_argument("--independent", action="store_true")
+    parser.add_argument("--review", action="store_true")
+    parser.add_argument("--unknown")
+    parser.add_argument("--seed", type=int, default=1234)
+    parser.add_argument("--epochs", type=int, default=45)
+    parser.add_argument("--save")
+    parser.add_argument("--prefix", type=float, default=1.)
+    parser.add_argument("--test-prefix", type=float, default=1.)
+    parser.add_argument("--missing", type=float, default=0.)
+    args = vars(parser.parse_args())
+    path = args.pop("csv")
+    if path:
+        print(fit(*read_tracks(path), **args))
+    else:
+        batch = run_path(str(ROOT / "data_example"))["example_batch"]()
+        print("Synthetic predictions:", predict(MBFN(12, 68), [batch], "cpu")[1].tolist())

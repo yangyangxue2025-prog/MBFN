@@ -36,3 +36,76 @@ def summarize_segments(state_mask, durations, distances=None, speeds=None):
             segment_speeds.append(float(valid_speeds.mean()) if valid_speeds.size else 0.0)
             start = None
     return segment_durations, segment_distances, segment_speeds
+
+
+def speed_state(s):
+    """Stop, low, medium, high. Exactly 10 kn is medium."""
+    return np.select([s < 1, s < 5, s <= 10], [0, 1, 2], default=3)
+
+
+def segment_features(s, turn, hours, distance):
+    state = speed_state(s)
+    stop, _, _ = summarize_segments(state == 0, hours)
+    sail, miles, speeds = summarize_segments(state != 0, hours, distance, s)
+    count = len(stop)
+    stop = np.asarray(stop or [0.0])
+    segments = [
+        count, stop.max(), stop.mean(), np.median(stop), stop.sum(),
+        stop.sum() / (hours.sum() + 1e-6),
+        *((stop >= h).sum() for h in (6, 12, 24)),
+        len(sail), np.mean(sail or [0]), max(sail, default=0),
+        np.mean(speeds or [0]), np.std(speeds or [0]), max(miles, default=0),
+    ]
+    q = np.percentile(s, [5, 10, 25, 75, 90, 95])
+    distribution = [*q, q[3] - q[2], *np.percentile(turn, [50, 75, 90, 95]),
+                    *((turn >= angle).mean() for angle in (30, 60, 90))]
+    a, b = state[:-1], state[1:]
+    pairs = np.bincount(4 * a + b, minlength=16).reshape(4, 4) / max(len(a), 1)
+    transitions = pairs[~np.eye(4, dtype=bool)]
+    alternation = pairs[0, 1:].sum() + pairs[1:, 0].sum()
+    return [*segments, *distribution, *transitions, transitions.sum(), alternation]
+
+
+def features(points):
+    """One vessel, columns: timestamp (seconds), lat, lon, SOG (kn), COG (deg)."""
+    x = np.asarray(points, dtype=float)
+    if x.ndim != 2 or x.shape[1] != 5 or not len(x) or not np.isfinite(x).all():
+        raise ValueError("Expected finite non-empty N x 5 observations")
+    t, lat, lon, s, course = x.T
+    if (np.diff(t) <= 0).any() or (s < 0).any() or (np.abs(lat) > 90).any() or (
+            np.abs(lon) > 180).any() or (course < 0).any() or (course >= 360).any():
+        raise ValueError("Check timestamps, position, SOG and COG")
+
+    def diff(v):
+        return np.diff(v, prepend=v[0])
+
+    phi, lam, theta = np.radians([lat, lon, course])
+    hav = (np.sin(diff(phi) / 2)**2
+           + np.cos(phi) * np.cos(np.roll(phi, 1)) * np.sin(diff(lam) / 2)**2)
+    d = 2 * 3440.065 * np.arcsin(np.sqrt(hav.clip(0, 1)))
+    dt = diff(t)
+    hours = dt / 3600
+    turn = np.abs((diff(course) + 180) % 360 - 180)
+    acc = np.divide(diff(s), hours, out=np.zeros_like(s), where=hours > 0)
+    motion = np.column_stack([
+        lat - lat[0], lon - lon[0], s.clip(0, 25) / 25, np.sin(theta), np.cos(theta),
+        np.log1p(dt.clip(0, 86400)) / np.log1p(86400),
+        np.log1p(d.clip(0, 200)) / np.log1p(200),
+        diff(s).clip(-25, 25) / 25, turn / 180, acc.clip(-20, 20) / 20,
+        s < 1, s > 10,
+    ])
+    seq, mask = resample_or_pad_sequence(motion, 256)
+    # Compute statistics before resampling, including zero first differences.
+    lo, hi = (s < 1).mean(), (s > 10).mean()
+    dy, dx = np.ptp(lat), np.ptp(lon)
+    base = [len(s), hours.sum(), s.mean(), s.std(), s.max(), np.median(s),
+            lo, hi, d.mean(), d.sum(), turn.mean(), turn.std(), acc.mean(), dy, dx]
+    eps = 1e-6
+    cv = s.std() / (s.mean() + eps)
+    interactions = [
+        cv, np.median(s) - s.mean(), lo / (hi + .05), d.sum() / (hours.sum() + eps),
+        dy * dx, d.sum() / (dy + dx + eps), turn.mean() / (d.mean() + .05),
+        lo * np.log1p(d.sum()), hi / (s.std() + .1), lo * (1 - hi) * min(cv, 10),
+    ]
+    stats = base + interactions + segment_features(s, turn, hours, d)
+    return seq, mask.astype(bool), np.asarray(stats, dtype=np.float64)

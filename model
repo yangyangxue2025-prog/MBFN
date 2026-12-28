@@ -40,18 +40,11 @@ class BehaviorAwareAttention(nn.Module):
             nn.Tanh(),
             nn.Linear(feature_dim // 2, 1),
         )
-        self.behavior_score = nn.Sequential(
-            nn.Linear(seq_input_dim, 32),
-            nn.GELU(),
-            nn.Linear(32, 1),
-        )
 
     def forward(self, h, raw_seq, mask):
-        temporal = self.temporal_score(h).squeeze(-1)
-        behavior = self.behavior_score(raw_seq).squeeze(-1)
-        score = temporal + behavior
-        score = score.masked_fill(mask == 0, -1e9)
-        attn = torch.softmax(score, dim=1)
+        # Fig. 4 scores H only. Xd enters through H (Algorithm 1).
+        score = self.temporal_score(h).squeeze(-1)
+        attn = torch.sigmoid(score.masked_fill(~mask.bool(), -torch.inf))
         pooled = torch.sum(h * attn.unsqueeze(-1), dim=1)
         return pooled, attn
 
@@ -69,9 +62,9 @@ class MultiScaleBehaviorAwareModel(nn.Module):
             dropout=0.12,
             batch_first=True,
             activation="gelu",
-            norm_first=True,
+            norm_first=False,
         )
-        self.context_encoder = nn.TransformerEncoder(encoder_layer, num_layers=3)
+        self.context_encoder = nn.TransformerEncoder(encoder_layer, num_layers=3, enable_nested_tensor=False)
         self.attention = BehaviorAwareAttention(encoded_dim, seq_dim)
         self.seq_projector = nn.Sequential(
             nn.Linear(encoded_dim * 3, 160),
@@ -109,18 +102,26 @@ class MultiScaleBehaviorAwareModel(nn.Module):
             nn.Linear(96, num_classes),
         )
 
-    def forward(self, seq, mask, tabular, return_attention=False):
-        h = self.seq_encoder(self.seq_input_proj(seq))
+    def forward(self, seq, mask, tabular, return_attention=False, return_details=False):
+        mask = mask.bool()
+        if not mask.any(dim=1).all():
+            raise ValueError("Empty trajectory")
+        padding = ~mask.unsqueeze(-1)
+        projected = self.seq_input_proj(seq.masked_fill(padding, 0))
+        h = self.seq_encoder(projected.masked_fill(padding, 0))
         h = self.context_encoder(h, src_key_padding_mask=(mask == 0))
         attn_pool, attn = self.attention(h, seq, mask)
         valid_mask = mask.unsqueeze(-1)
         mean_pool = (h * valid_mask).sum(dim=1) / valid_mask.sum(dim=1).clamp(min=1.0)
-        max_pool = h.masked_fill(valid_mask == 0, -1e4).max(dim=1).values
+        max_pool = h.masked_fill(valid_mask == 0, -torch.inf).max(dim=1).values
         seq_repr = self.seq_projector(torch.cat([attn_pool, mean_pool, max_pool], dim=1))
         tab_repr = self.tabular_encoder(tabular)
         gate = self.fusion_gate(torch.cat([seq_repr, tab_repr], dim=1))
         fused = gate * seq_repr + (1.0 - gate) * tab_repr
         logits = self.fusion_classifier(fused)
+        if return_details:
+            return logits, {"attention": attn, "gate": gate, "fused": fused,
+                            "motion": seq_repr, "statistics": tab_repr}
         if return_attention:
             return logits, attn
         return logits
