@@ -1,95 +1,45 @@
-"""Eight synthetic AIS tracks, two per vessel type. No observed vessel data.
+"""Load eight real preprocessed training examples (two per vessel type).
 
-Run python data_example to reproduce the CSV files in synthetic_examples/.
-motion.csv contains valid steps only. Batch tensors are padded to 256 steps.
-statistics.csv contains 25 trajectory and 43 segment features in utils order,
-before scaling. Timestamps are simulated elapsed seconds, speeds in knots,
-positions and courses in degrees. Labels illustrate the API only.
-These samples are too few for the training split or performance evaluation.
+processed_examples/motion.csv has 256 steps per sample, a validity mask and
+12 motion features. Coordinates are relative to the first point. No original
+vessel identifiers, absolute positions or timestamps are included.
+processed_examples/statistics.csv contains 25 trajectory and 43 segment
+features standardised using the training split. Do not standardise again.
+These files illustrate model inputs only. They are not a benchmark or raw
+input for the CSV training command. Run python data_example to check shapes.
 """
-import csv
 from pathlib import Path
-from runpy import run_path
 
 import numpy as np
+import pandas as pd
 import torch
 
 SHIP_TYPES = ("Dry bulk carrier", "Oil tanker", "Fishing vessel", "Container ship")
 SEQUENCE_FEATURES = (
     "lat_rel", "lon_rel", "sog_norm", "cog_sin", "cog_cos",
     "delta_t_norm", "delta_distance_norm", "delta_sog_norm",
-    "absolute_cog_change_norm", "acceleration_norm", "is_stop", "is_high_speed",
+    "turn_rate_norm", "acceleration_norm", "is_stop", "is_high_speed",
 )
 MAX_SEQUENCE_LENGTH = 256
 TABULAR_FEATURE_COUNT = 25 + 43
 
 
-# Each tuple gives SOG at six successive waypoints, then COG at those points.
-PROFILES = (
-    ((0.2, 7, 11, 12, 9, 0.4), (70, 72, 81, 80, 84, 95)),
-    ((9, 10, 0.3, 0.2, 8, 11), (140, 141, 147, 153, 165, 166)),
-    ((0.3, 0.4, 8, 10, 11, 7), (15, 20, 32, 34, 30, 28)),
-    ((11, 10, 9, 4, 0.4, 0.1), (270, 264, 260, 254, 244, 230)),
-    ((7, 3, 4, 2, 4, 8), (345, 410, 525, 385, 535, 505)),
-    ((5, 2, 3, 0.6, 3, 6), (50, 180, 310, 420, 540, 535)),
-    ((5, 15, 17, 16, 15, 6), (115, 121, 122, 120, 122, 126)),
-    ((16, 17, 15, 16, 12, 1), (350, 355, 362, 364, 369, 380)),
-)
-
-
-def synthetic_tracks():
-    """Integrate invented speed and course profiles at ten-minute intervals."""
-    for i, (speeds, courses) in enumerate(PROFILES):
-        u = np.linspace(0, 5, 31)
-        speed = np.interp(u, np.arange(6), speeds)
-        course = np.interp(u, np.arange(6), courses) % 360
-        lat, lon = 30., -40.
-        points = []
-        for j, (s, c) in enumerate(zip(speed, course)):
-            if j:
-                angle = np.deg2rad(c)
-                lat += s * np.cos(angle) / 360
-                lon += s * np.sin(angle) / (360 * np.cos(np.deg2rad(lat)))
-            points.append((600*j, round(lat, 7), round(lon, 7), round(s, 4), round(c, 4)))
-        yield f"SIM-{i+1:02d}", i//2, np.array(points)
-
-
-def processed_examples():
-    features = run_path(str(Path(__file__).with_name("utils")))["features"]
-    for key, label, track in synthetic_tracks():
-        yield key, label, track, *features(track)
-
-
 def example_batch(all_samples=False):
-    """Default: one example per class. Set all_samples=True to use all eight."""
-    rows = list(processed_examples())
+    """Return one sample per class by default, or all eight if requested."""
+    folder = Path(__file__).with_name("processed_examples")
+    stats = pd.read_csv(folder / "statistics.csv")
+    motion = pd.read_csv(folder / "motion.csv")
+    groups = motion.groupby("sample_id")
     if not all_samples:
-        rows = rows[::2]
-    seq, mask, stats = map(np.stack, zip(*(r[3:] for r in rows)))
-    # Demo only. For research, fit statistics on training samples alone.
-    stats = (stats - stats.mean(0)) / np.maximum(stats.std(0), 1e-8)
-    return (torch.from_numpy(seq), torch.from_numpy(mask),
-            torch.tensor(stats, dtype=torch.float32), torch.tensor([r[1] for r in rows]))
-
-
-def export_csv():
-    folder = Path(__file__).with_name("synthetic_examples")
-    folder.mkdir(exist_ok=True)
-    with ((folder / "tracks.csv").open("w", newline="") as a,
-          (folder / "motion.csv").open("w", newline="") as b,
-          (folder / "statistics.csv").open("w", newline="") as c):
-        tracks, motion, stats = [csv.writer(f, lineterminator="\n") for f in (a, b, c)]
-        meta = ["vessel_id", "label", "ship_type"]
-        tracks.writerow(meta + ["timestamp", "lat", "lon", "sog", "cog"])
-        motion.writerow(meta + ["step", *SEQUENCE_FEATURES])
-        stats.writerow(meta + [f"trajectory_{i+1}" for i in range(25)]
-                       + [f"segment_{i+1}" for i in range(43)])
-        for key, label, track, seq, mask, vector in processed_examples():
-            row = [key, label, SHIP_TYPES[label]]
-            tracks.writerows(row + list(point) for point in track)
-            motion.writerows(row + [j, *point] for j, point in enumerate(seq[mask]))
-            stats.writerow(row + list(vector))
+        stats = stats.drop_duplicates("label")
+    rows = [groups.get_group(key).sort_values("step") for key in stats.sample_id]
+    seq = np.stack([r[list(SEQUENCE_FEATURES)].to_numpy(np.float32) for r in rows])
+    mask = np.stack([r.valid.to_numpy(bool) for r in rows])
+    tabular = stats.drop(columns=["sample_id", "label", "ship_type"]).to_numpy(np.float32)
+    return tuple(torch.from_numpy(x) for x in
+                 (seq, mask, tabular, stats.label.to_numpy(np.int64, copy=True)))
 
 
 if __name__ == "__main__":
-    export_csv()
+    for tensor in example_batch(all_samples=True):
+        print(tuple(tensor.shape))

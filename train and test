@@ -227,4 +227,4 @@ if __name__ == "__main__":
         print(fit(*read_tracks(path), **args))
     else:
         batch = run_path(str(ROOT / "data_example"))["example_batch"]()
-        print("Synthetic predictions:", predict(MBFN(12, 68), [batch], "cpu")[1].tolist())
+        print("Example predictions (untrained model):", predict(MBFN(12, 68), [batch], "cpu")[1].tolist())
