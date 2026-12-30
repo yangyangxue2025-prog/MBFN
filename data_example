@@ -1,4 +1,13 @@
-"""Synthetic AIS tracks for checking the interface only."""
+"""Eight synthetic AIS tracks, two per vessel type. No observed vessel data.
+
+Run python data_example to reproduce the CSV files in synthetic_examples/.
+motion.csv contains valid steps only. Batch tensors are padded to 256 steps.
+statistics.csv contains 25 trajectory and 43 segment features in utils order,
+before scaling. Timestamps are simulated elapsed seconds, speeds in knots,
+positions and courses in degrees. Labels illustrate the API only.
+These samples are too few for the training split or performance evaluation.
+"""
+import csv
 from pathlib import Path
 from runpy import run_path
 
@@ -15,17 +24,72 @@ MAX_SEQUENCE_LENGTH = 256
 TABULAR_FEATURE_COUNT = 25 + 43
 
 
-def example_batch():
+# Each tuple gives SOG at six successive waypoints, then COG at those points.
+PROFILES = (
+    ((0.2, 7, 11, 12, 9, 0.4), (70, 72, 81, 80, 84, 95)),
+    ((9, 10, 0.3, 0.2, 8, 11), (140, 141, 147, 153, 165, 166)),
+    ((0.3, 0.4, 8, 10, 11, 7), (15, 20, 32, 34, 30, 28)),
+    ((11, 10, 9, 4, 0.4, 0.1), (270, 264, 260, 254, 244, 230)),
+    ((7, 3, 4, 2, 4, 8), (345, 410, 525, 385, 535, 505)),
+    ((5, 2, 3, 0.6, 3, 6), (50, 180, 310, 420, 540, 535)),
+    ((5, 15, 17, 16, 15, 6), (115, 121, 122, 120, 122, 126)),
+    ((16, 17, 15, 16, 12, 1), (350, 355, 362, 364, 369, 380)),
+)
+
+
+def synthetic_tracks():
+    """Integrate invented speed and course profiles at ten-minute intervals."""
+    for i, (speeds, courses) in enumerate(PROFILES):
+        u = np.linspace(0, 5, 31)
+        speed = np.interp(u, np.arange(6), speeds)
+        course = np.interp(u, np.arange(6), courses) % 360
+        lat, lon = 30., -40.
+        points = []
+        for j, (s, c) in enumerate(zip(speed, course)):
+            if j:
+                angle = np.deg2rad(c)
+                lat += s * np.cos(angle) / 360
+                lon += s * np.sin(angle) / (360 * np.cos(np.deg2rad(lat)))
+            points.append((600*j, round(lat, 7), round(lon, 7), round(s, 4), round(c, 4)))
+        yield f"SIM-{i+1:02d}", i//2, np.array(points)
+
+
+def processed_examples():
     features = run_path(str(Path(__file__).with_name("utils")))["features"]
-    rows = []
-    for i, length in enumerate([24, 32, 48, 64]):
-        t = np.arange(length)
-        speed = (2 + 4*i) + 2*np.sin(t/3)
-        rows.append(features(np.column_stack([
-            t*600, 30 + .01*t, 120 + .01*t, speed, (359 + 3*t) % 360,
-        ])))
-    seq, mask, stats = map(np.stack, zip(*rows))
-    # Only for this self-contained example. Real data uses training-only statistics.
+    for key, label, track in synthetic_tracks():
+        yield key, label, track, *features(track)
+
+
+def example_batch(all_samples=False):
+    """Default: one example per class. Set all_samples=True to use all eight."""
+    rows = list(processed_examples())
+    if not all_samples:
+        rows = rows[::2]
+    seq, mask, stats = map(np.stack, zip(*(r[3:] for r in rows)))
+    # Demo only. For research, fit statistics on training samples alone.
     stats = (stats - stats.mean(0)) / np.maximum(stats.std(0), 1e-8)
     return (torch.from_numpy(seq), torch.from_numpy(mask),
-            torch.tensor(stats, dtype=torch.float32), torch.arange(len(SHIP_TYPES)))
+            torch.tensor(stats, dtype=torch.float32), torch.tensor([r[1] for r in rows]))
+
+
+def export_csv():
+    folder = Path(__file__).with_name("synthetic_examples")
+    folder.mkdir(exist_ok=True)
+    with ((folder / "tracks.csv").open("w", newline="") as a,
+          (folder / "motion.csv").open("w", newline="") as b,
+          (folder / "statistics.csv").open("w", newline="") as c):
+        tracks, motion, stats = [csv.writer(f, lineterminator="\n") for f in (a, b, c)]
+        meta = ["vessel_id", "label", "ship_type"]
+        tracks.writerow(meta + ["timestamp", "lat", "lon", "sog", "cog"])
+        motion.writerow(meta + ["step", *SEQUENCE_FEATURES])
+        stats.writerow(meta + [f"trajectory_{i+1}" for i in range(25)]
+                       + [f"segment_{i+1}" for i in range(43)])
+        for key, label, track, seq, mask, vector in processed_examples():
+            row = [key, label, SHIP_TYPES[label]]
+            tracks.writerows(row + list(point) for point in track)
+            motion.writerows(row + [j, *point] for j, point in enumerate(seq[mask]))
+            stats.writerow(row + list(vector))
+
+
+if __name__ == "__main__":
+    export_csv()
