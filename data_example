@@ -1,4 +1,4 @@
-"""Load eight real preprocessed training examples (two per vessel type).
+"""Load a subset of preprocessed vessel trajectories from the training set.
 
 processed_examples/motion.csv has 256 steps per sample, a validity mask and
 12 motion features. Coordinates are relative to the first point. No original
@@ -25,7 +25,7 @@ TABULAR_FEATURE_COUNT = 25 + 43
 
 
 def example_batch(all_samples=False):
-    """Return one sample per class by default, or all eight if requested."""
+    """Return one sample per class by default, or all available examples if requested."""
     folder = Path(__file__).with_name("processed_examples")
     stats = pd.read_csv(folder / "statistics.csv")
     motion = pd.read_csv(folder / "motion.csv")
